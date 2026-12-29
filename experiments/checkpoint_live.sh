@@ -11,3 +11,4 @@ git stash -q -u; ./checkpoint.py verify "$T" "$id" && echo "verified from GitHub
 AGENT_ID=$B ./checkpoint.py resume "$T" "$id" | grep next_action
 [ "$(cat new.txt)" = unfinished ] && grep -q '^changed$' README.md && echo "work restored"
 AGENT_ID=$B ./checkpoint.py drop "$T"; AGENT_ID=$B ./claim.py release "$T"; echo "refs left: $(git ls-remote origin "refs/checkpoints/*" | wc -l)"
+# rerun
