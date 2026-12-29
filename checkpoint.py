@@ -61,6 +61,7 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True   # a cache folder would make the working tree dirty
 import claim
 from claim import Error, git
 
