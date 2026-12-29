@@ -1,0 +1,16 @@
+name: checkpoint live
+on:
+  push:
+    branches: [main]
+    paths: [experiments/checkpoint_live.sh, .github/workflows/checkpoint-live.yml]
+permissions:
+  contents: write
+jobs:
+  live:
+    runs-on: ${{ matrix.os }}
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest]}}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - run: experiments/checkpoint_live.sh

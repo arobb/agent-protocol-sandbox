@@ -35,7 +35,7 @@ Post a comment with `/claim-request` alone on the first line and one JSON object
 - `commit` is the full 40-character id of a commit that is already on GitHub, for example on a side branch. It must contain the current target branch.
 - `ttl` is 5 to 240 minutes, 30 by default. `publish` also renews the claims for this time.
 
-Text after the JSON object is ignored only if a blank line separates them, because some clients add a footer to every comment. Other fields, and requests longer than 8,192 bytes, are rejected.
+Send one request in each comment. Text after the JSON object is ignored only if a blank line separates them, because some clients add a footer to every comment. Other fields, and requests longer than 8,192 bytes, are rejected.
 
 ## Results
 

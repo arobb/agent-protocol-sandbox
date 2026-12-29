@@ -125,19 +125,28 @@ def current(resource):
     """(commit id, claim) for a resource, or ("", None) if unclaimed."""
     ref = ref_for(resource)
     sha = remote_refs(ref).get(ref, "")
-    return (sha, read(ref, sha)) if sha else ("", None)
+    while sha:
+        try:
+            return sha, read(ref, sha)
+        except Error:
+            now = remote_refs(ref).get(ref, "")
+            if now == sha:
+                raise
+            sha = now            # the claim changed during the read, so read it again
+    return "", None
 
 
 def held_by(claim, owner):
     return bool(claim) and claim["owner"] == owner and claim["expires"] > time.time()
 
 
-def new_claim(resource, owner, ttl, published=None):
+def new_claim(resource, owner, ttl, published=None, floor=0):
     """Create a claim commit. Returns (commit id, expiry).
 
-    published identifies the last publish operation that changed this claim.
+    published identifies the last publish operation that changed this claim. The expiry is
+    never earlier than floor, because a supervisor may rely on the expiry that it saw.
     """
-    expires = time.time() + ttl
+    expires = max(floor, time.time() + ttl)
     body = json.dumps({"resource": resource, "owner": owner, "expires": expires,
                        "published": published, "nonce": uuid.uuid4().hex})
     return git("-c", "user.name=claims", "-c", "user.email=claims@localhost",
@@ -167,8 +176,8 @@ def renew(resource, owner, ttl):
         sha, claim = current(resource)
         if not held_by(claim, owner):
             return False
-        new, expires = new_claim(resource, owner, ttl, claim["published"])
-        if swap(ref_for(resource), sha, new, until=min(claim["expires"], expires)):
+        new, expires = new_claim(resource, owner, ttl, claim["published"], claim["expires"])
+        if swap(ref_for(resource), sha, new, until=claim["expires"]):
             return time.time() < expires
     raise Error(f"{resource} kept changing during renewal")
 
@@ -205,8 +214,8 @@ def publish(resources, owner, ttl, branch):
                 return False, f"lost claim on {r}"
             ref = ref_for(r)
             before[ref] = sha
-            new, expires = new_claim(r, owner, ttl, operation)
-            until = min(until, claim["expires"], expires)
+            new, expires = new_claim(r, owner, ttl, operation, claim["expires"])
+            until = min(until, claim["expires"])
             renewed = min(renewed, expires)
             leases.append(f"--force-with-lease={ref}:{sha}")
             updates.append(f"{new}:{ref}")
