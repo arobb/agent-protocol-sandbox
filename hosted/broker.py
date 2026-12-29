@@ -82,10 +82,13 @@ def parse(data):
     try:
         text = data.decode()
         first, _, rest = text.partition("\n")
-        request = json.loads(rest if first.rstrip("\r") == MARKER else text,
-                             object_pairs_hook=unique)
+        body = (rest if first.rstrip("\r") == MARKER else text).lstrip()
+        request, end = json.JSONDecoder(object_pairs_hook=unique).raw_decode(body)
+        # Some clients add a footer to every comment, so text after a blank line is ignored.
+        if not re.match(r"[ \t]*(\r?\n[ \t]*(\r?\n|$)|$)", body[end:]):
+            raise ValueError("text follows the object")
     except (ValueError, RecursionError):
-        raise Invalid("the request is not valid JSON, or repeats a field")
+        raise Invalid("the request is not one valid JSON object, or repeats a field")
     if not isinstance(request, dict):
         raise Invalid("the request is not a JSON object")
     return request

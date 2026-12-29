@@ -35,7 +35,7 @@ Post a comment with `/claim-request` alone on the first line and one JSON object
 - `commit` is the full 40-character id of a commit that is already on GitHub, for example on a side branch. It must contain the current target branch.
 - `ttl` is 5 to 240 minutes, 30 by default. `publish` also renews the claims for this time.
 
-Other fields, and requests longer than 8,192 bytes, are rejected.
+Text after the JSON object is ignored only if a blank line separates them, because some clients add a footer to every comment. Other fields, and requests longer than 8,192 bytes, are rejected.
 
 ## Results
 
@@ -54,13 +54,15 @@ The reply names the id of the request comment and contains one JSON object:
 | 2 | `unknown` | The action may have happened. Resolve it as described below before doing anything else |
 | 3 | `invalid` | Nothing ran. Correct the request and send it in a new comment |
 
-When a `claim` fails, the broker releases whatever it took. If that also fails, `error` names the resources that may still be held. After an `unknown` claim, or a refused one that returned an identity, send `release` with that identity and every resource you asked for. The release is `refused` if the identity holds nothing. Then claim again.
+When a `claim` fails, the broker releases whatever it took. If that also fails, `error` names the resources that may still be held. After an `unknown` claim, or a refused one that returned an identity, send `release` with that identity and every resource you asked for. The release is `refused` if the identity didn't hold every resource, but it still frees the ones it held. Then claim again.
 
 After an `unknown` publish, send `check` with all your claims, then compare the target branch with your commit:
 
 - If the branch contains the commit and `check` is `ok`, the commit is published. Don't publish it again.
 - If the branch doesn't contain the commit and `check` is `ok`, read `error`. Publish again only if its cause was temporary.
 - If `check` is `refused`, stop. Another agent may hold the claim.
+
+After an unknown `renew`, send `check`, and stop work if it is refused. After an unknown `release`, `check` or `list`, send the request again.
 
 If no reply arrives, don't repeat the comment, because that would run the action a second time. Send `list` in a new comment and look for claims under your name, which must differ from other agents' names, or compare the target branch after a `publish`. A person can also run the same job again on GitHub. That never repeats the action. It returns the recorded result with `replayed` set to true, or `unknown` if the first run was interrupted. A replayed result describes the claim at the time in `finished`.
 
