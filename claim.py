@@ -85,6 +85,7 @@ def git(*args, stdin="", until=float("inf"), limit=60, env=None):
             raise Error(f"git {args[0]} timed out")
         raise
     if p.returncode:
+        kill_group(p, signal.SIGKILL)    # a helper can outlive a git that failed
         raise Error(f"git {args[0]}: {err.strip()}")
     return out.rstrip("\n")
 

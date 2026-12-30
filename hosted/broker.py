@@ -8,15 +8,18 @@ Reads a JSON request on stdin, optionally after a first line that contains only
 Run it inside a full clone of the project. It uses the claim.py in the folder above its
 own, and never runs or checks out files from a requested commit.
 
-REQUEST_KEY identifies the request. The workflow sets it to the id that GitHub gave the
-comment. The key gets its own ref on the remote before the action starts, so running the
-same job again returns the recorded result instead of repeating the action. The request's
-own id is only a label for the reply.
+The request's id is a UUID that the agent chooses. It gets its own ref on the remote before
+the action starts, so sending the same request again returns the recorded result instead of
+repeating the action. The action starts and finishes within the request's wait, counted
+from REQUESTED_AT, or it doesn't happen.
 
-Environment: REQUEST_KEY (required, digits), BROKER_BRANCH (where publish pushes, main), BROKER_PREFIX (refs/broker/),
-and the CLAIM_REMOTE and CLAIM_PREFIX that claim.py reads.
+Environment: REQUESTED_AT (required, when the request was sent, like 2027-01-01T00:00:00Z),
+BROKER_BRANCH (where publish pushes, main), BROKER_PREFIX (refs/broker/), and the
+CLAIM_REMOTE and CLAIM_PREFIX that claim.py reads.
 """
+import calendar
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -40,9 +43,10 @@ OUTCOMES = ["ok", "refused", "unknown", "invalid"]   # the index is the exit cod
 MAX_BYTES, MAX_RESOURCES = 8192, 10
 MAX_OUTPUT, MAX_ERROR = 50000, 8000   # as JSON, so a reply fits in GitHub's 65,536 characters
 MIN_TTL, DEFAULT_TTL, MAX_TTL = 5, 30, 240           # minutes
+MIN_WAIT, DEFAULT_WAIT, MAX_WAIT = 1, 5, 60          # minutes
 DEADLINE = 180   # seconds for the action, less than MIN_TTL so new claims outlast it
 
-# The fields each action needs, besides id and action. Only the actions in TTL accept a ttl.
+# The fields each action needs, besides id, action and wait. Only the actions in TTL accept a ttl.
 FIELDS = {
     "claim": {"name", "resources"},
     "renew": {"identity", "resources"},
@@ -53,7 +57,7 @@ FIELDS = {
 }
 TTL = {"claim", "renew", "publish"}
 PATTERNS = {
-    "id": r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}",
+    "id": r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     "name": r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
     "identity": r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}",
     "commit": r"[0-9a-f]{40}",
@@ -95,11 +99,12 @@ def parse(data):
 
 
 def validate(request):
-    """Check every field, and fill in the default ttl."""
+    """Check every field, and fill in the default ttl and wait."""
     action = request.get("action")
     if not isinstance(action, str) or action not in FIELDS:
         raise Invalid("action must be one of " + ", ".join(FIELDS))
-    needed = FIELDS[action] | {"id", "action"}
+    needed = FIELDS[action] | {"id", "action", "wait"}
+    request.setdefault("wait", DEFAULT_WAIT)
     if action in TTL:
         request.setdefault("ttl", DEFAULT_TTL)
         needed = needed | {"ttl"}
@@ -114,10 +119,11 @@ def validate(request):
             raise Invalid(f"resources must be a list of 1 to {MAX_RESOURCES} strings")
         if not all(matches(RESOURCE, x) for x in r) or len(set(r)) != len(r):
             raise Invalid(f"resources must be different strings that match {RESOURCE}")
-    if "ttl" in needed:
+    for field, low, high in (("ttl", MIN_TTL, MAX_TTL), ("wait", MIN_WAIT, MAX_WAIT)):
         # type() also rejects true and false, and the comparison rejects NaN.
-        if type(request["ttl"]) not in (int, float) or not MIN_TTL <= request["ttl"] <= MAX_TTL:
-            raise Invalid(f"ttl must be a number of minutes from {MIN_TTL} to {MAX_TTL}")
+        if field in needed and (type(request[field]) not in (int, float)
+                                or not low <= request[field] <= high):
+            raise Invalid(f"{field} must be a number of minutes from {low} to {high}")
 
 
 def cut(text, limit):
@@ -127,12 +133,13 @@ def cut(text, limit):
     return text
 
 
-def make_result(request_id, code, output="", error=""):
+def make_result(request_id, code, output="", error="", deadline=None):
     shown = cut(output, MAX_OUTPUT)
     if shown != output:
         error = f"the output was cut, so its last line may be incomplete\n{error}".strip()
     return {"id": request_id, "exit": code, "outcome": OUTCOMES[code], "output": shown,
-            "error": cut(error, MAX_ERROR), "finished": round(time.time(), 3), "replayed": False}
+            "error": cut(error, MAX_ERROR), "deadline": deadline,
+            "finished": round(time.time(), 3), "replayed": False}
 
 
 def claim_all(resources, owner, ttl):
@@ -204,35 +211,65 @@ def perform(request, owner):
     return (1, "", "refused: this identity doesn't hold " + ", ".join(lost)) if lost else (0, "", "")
 
 
-def record(result, *parent):
-    """Create a commit that holds a result."""
-    # Without the nonce, two runs could create the same commit and both think they own the key.
-    body = json.dumps({"result": result, "nonce": uuid.uuid4().hex})
+def digest(request):
+    """Identifies what a request does. A repeated request may have a different wait."""
+    same = {k: v for k, v in request.items() if k != "wait"}
+    return hashlib.sha256(json.dumps(same, sort_keys=True).encode()).hexdigest()
+
+
+def confirmed(request, owner):
+    """The earliest expiry of the claims that a successful request named, or None."""
+    if request["action"] not in ("claim", "renew", "check", "publish"):
+        return None
+    try:
+        claims = [claim.current(r)[1] for r in request["resources"]]
+    except Exception:
+        return None
+    if not all(claim.held_by(c, owner) for c in claims):
+        return None
+    return min(c["expires"] for c in claims)
+
+
+def record(request, result, *parent):
+    """Create a commit that holds a request's result."""
+    # Without the nonce, two runs could create the same commit and both think they own the id.
+    body = json.dumps({"request": digest(request), "result": result, "nonce": uuid.uuid4().hex})
     return claim.git("-c", "user.name=broker", "-c", "user.email=broker@localhost",
                      "commit-tree", *parent, "-m", body, claim.git("mktree"))
 
 
-def replay(request_id, ref):
-    """The recorded result of an earlier run of the same job."""
+def replay(request, ref):
+    """The recorded result of an earlier run of the same request."""
     try:
-        result = claim.read(ref, claim.remote_refs(ref)[ref])["result"]
+        earlier = claim.read(ref, claim.remote_refs(ref)[ref])
+        if earlier["request"] != digest(request):
+            return make_result(request["id"], 3, "", "invalid: a different request already used "
+                               "this id, so nothing ran")
+        result = earlier["result"]
     except Exception as e:
-        result = make_result(request_id, 2, "", "an earlier run handled this request, but its "
+        result = make_result(request["id"], 2, "", "an earlier run handled this request, but its "
                              f"result can't be read: {e}")
     return {**result, "replayed": True}
 
 
-def handle(request, key):
-    ref, owner, attempted = RECORDS + key, request.get("identity"), ""
+def handle(request, requested):
+    ref, owner, attempted = RECORDS + request["id"], request.get("identity"), ""
+    last = requested + request["wait"] * 60
     if request["action"] == "claim":
         owner = attempted = claim.identity(request["name"])
     claim.stop_at = time.time() + DEADLINE
     try:
-        started = record(make_result(
+        if claim.remote_refs(ref):
+            return replay(request, ref)
+        if time.time() >= last:
+            return make_result(request["id"], 1, "", "refused: this run started after the "
+                               "request's wait had passed, so it did nothing")
+        claim.stop_at = min(claim.stop_at, last)
+        started = record(request, make_result(
             request["id"], 2, attempted, "an earlier run started this request and hasn't "
             "stored a result. It is still running or was interrupted"))
         if not claim.swap(ref, "", started):
-            return replay(request["id"], ref)
+            return replay(request, ref)
     except Exception as e:
         return make_result(request["id"], 2, attempted, "this run couldn't record the request, "
                            f"so it didn't start the action: {e}")
@@ -240,30 +277,34 @@ def handle(request, key):
         code, output, error = perform(request, owner)
     except Exception as e:     # the action may have changed the remote
         code, output, error = 2, attempted, f"error: {e or type(e).__name__}"
-    result = make_result(request["id"], code, output, error)
     claim.stop_at = time.time() + 30
+    result = make_result(request["id"], code, output, error,
+                         confirmed(request, owner) if code == 0 else None)
     try:
-        if not claim.swap(ref, started, record(result, "-p", started)):
+        if not claim.swap(ref, started, record(request, result, "-p", started)):
             raise claim.Error("the record was changed")
     except Exception as e:
-        result["error"] = cut(result["error"] + "\nthe result was not stored, so running this "
-                              f"job again will report unknown: {e}", MAX_ERROR)
+        result["error"] = cut(result["error"] + "\nthe result was not stored, so repeating this "
+                              f"request will report unknown: {e}", MAX_ERROR)
     return result
 
 
 def main():
-    request_id, key = None, os.environ.get("REQUEST_KEY", "")
+    request_id = None
     try:
         request = parse(sys.stdin.buffer.read(MAX_BYTES + 1))
         if matches(PATTERNS["id"], request.get("id")):
             request_id = request["id"]
         validate(request)
-        if not matches(r"[0-9]{1,20}", key):
-            raise Invalid("the workflow must set REQUEST_KEY to 1 to 20 digits")
+        try:
+            requested = calendar.timegm(time.strptime(
+                os.environ.get("REQUESTED_AT", ""), "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            raise Invalid("the workflow must set REQUESTED_AT to the time of the request")
     except Invalid as e:
         result = make_result(request_id, 3, "", f"invalid: {e}")
     else:
-        result = handle(request, key)
+        result = handle(request, requested)
     print(json.dumps(result))
 
 

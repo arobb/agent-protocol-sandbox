@@ -34,7 +34,7 @@ jobs:
       - name: run the request
         env:
           COMMENT: ${{ github.event.comment.body }}
-          REQUEST_KEY: ${{ github.event.comment.id }}   # only a re-run of this job repeats it
+          REQUESTED_AT: ${{ github.event.comment.created_at }}   # a job that starts too late does nothing
           BROKER_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -I hosted/broker.py <<< "$COMMENT" > "$RUNNER_TEMP/result.json"
       - name: reply

@@ -106,7 +106,7 @@ def problem(meta, fields):
 @contextlib.contextmanager
 def scratch():
     """An empty repository, so that a read can't be satisfied by local objects."""
-    with tempfile.TemporaryDirectory(prefix="checkpoint-") as repo:
+    with tempfile.TemporaryDirectory(prefix="checkpoint-", ignore_cleanup_errors=True) as repo:
         git("init", "-q", "--bare", "--template=",
             "--object-format=" + git("rev-parse", "--show-object-format"), repo)
         # Keep the remote's address and credentials, but copy every object.
@@ -324,7 +324,7 @@ def snapshot(head, base):
     nested = [p.rstrip("/") for p in others if p.endswith("/")]
     new = [p for p in others if not p.endswith("/")]
     say(f"{len(new)} untracked files included" + "".join(f"\n  {json.dumps(n)}" for n in new))
-    with tempfile.TemporaryDirectory(prefix="checkpoint-") as d:
+    with tempfile.TemporaryDirectory(prefix="checkpoint-", ignore_cleanup_errors=True) as d:
         env = {"GIT_INDEX_FILE": d + "/index"}
         with contextlib.suppress(FileNotFoundError):
             # copy2 keeps the time, which git needs to notice edits made just after the index
